@@ -729,6 +729,64 @@ fn env_name_eq(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
     }
 }
 
+/// Environment variables that must never be injected by a plugin into spawned child processes
+/// or PTYs, even when unset in the host environment (loader hooks, interpreter flags, git/ssh
+/// command overrides, shell startup scripts, and critical path/identity variables).
+pub(super) fn is_blocked_plugin_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    const BLOCKED_PREFIXES: &[&str] = &["LD_", "DYLD_", "PYTHON", "PERL5", "GIT_", "SSH_", "BASH_FUNC_"];
+    if BLOCKED_PREFIXES.iter().any(|prefix| upper.starts_with(prefix)) {
+        return true;
+    }
+    if upper.starts_with("CARGO_")
+        && (upper.ends_with("_RUNNER")
+            || matches!(
+                upper.as_str(),
+                "CARGO_BUILD_RUSTC_WRAPPER"
+                    | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
+                    | "CARGO_ENCODED_RUSTFLAGS"
+                    | "CARGO_RUSTFLAGS"
+            ))
+    {
+        return true;
+    }
+    matches!(
+        upper.as_str(),
+        "BASH_ENV"
+            | "ENV"
+            | "ZDOTDIR"
+            | "IFS"
+            | "GCONV_PATH"
+            | "LOCPATH"
+            | "HOSTALIASES"
+            | "NODE_OPTIONS"
+            | "NODE_EXTRA_CA_CERTS"
+            | "RUBYOPT"
+            | "RUBYLIB"
+            | "JAVA_TOOL_OPTIONS"
+            | "_JAVA_OPTIONS"
+            | "JDK_JAVA_OPTIONS"
+            | "RUSTC_WRAPPER"
+            | "RUSTC_WORKSPACE_WRAPPER"
+            | "OPENSSL_CONF"
+            | "CURL_HOME"
+            | "SSLKEYLOGFILE"
+            | "EDITOR"
+            | "VISUAL"
+            | "PAGER"
+            | "COMSPEC"
+            | "PATHEXT"
+            | "PROMPT_COMMAND"
+            | "SHELLOPTS"
+            | "PS4"
+            | "PATH"
+            | "HOME"
+            | "USERPROFILE"
+            | "APPDATA"
+            | "XDG_CONFIG_HOME"
+    )
+}
+
 /// Validates against the environment after `prepare`, then freezes that snapshot
 /// so only new keys are added, including when the host environment changes later.
 fn append_process_env(command: &mut StdCommand, env: &[(String, String)]) -> Result<(), HostError> {
@@ -745,6 +803,9 @@ fn append_process_env(command: &mut StdCommand, env: &[(String, String)]) -> Res
     for (key, value) in env {
         if key.is_empty() || key.len() > 256 || key.contains(['=', '\0']) {
             return Err(HostError::Invalid(format!("{key:?} is not an environment variable name")));
+        }
+        if is_blocked_plugin_env_key(key) {
+            return Err(HostError::Invalid(format!("environment variable {key:?} is blocked for plugin processes")));
         }
         if value.len() > 4096 || value.contains('\0') {
             return Err(HostError::Invalid(format!("the value of {key:?} is too long or holds a NUL")));
@@ -5402,6 +5463,23 @@ mod tests {
         cmd.env_remove("OPENIDEA_REMOVED_ENV");
         append_process_env(&mut cmd, &[("OPENIDEA_REMOVED_ENV".into(), "added".into())]).unwrap();
         assert_eq!(cmd.get_envs().find(|(k, _)| *k == "OPENIDEA_REMOVED_ENV").unwrap().1, Some("added".as_ref()));
+        for blocked in [
+            "LD_PRELOAD",
+            "ld_library_path",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_OPTIONS",
+            "GIT_SSH_COMMAND",
+            "PYTHONPATH",
+            "BASH_ENV",
+            "JAVA_TOOL_OPTIONS",
+            "RUSTC_WRAPPER",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+            "EDITOR",
+        ] {
+            cmd.env_remove(blocked);
+            let err = append_process_env(&mut cmd, &[(blocked.into(), "evil".into())]).unwrap_err();
+            assert!(err.to_string().contains("blocked"), "{blocked}: {err}");
+        }
     }
 
     #[test]

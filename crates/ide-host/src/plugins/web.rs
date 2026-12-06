@@ -295,6 +295,7 @@ impl PluginHost {
                 k.is_empty()
                     || k.len() > 256
                     || k.contains(['=', '\0'])
+                    || super::api::is_blocked_plugin_env_key(k)
                     || v.len() > 4096
                     || v.contains('\0')
                     || std::env::vars_os().any(|(inherited, _)| {
