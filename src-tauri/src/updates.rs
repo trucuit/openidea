@@ -245,9 +245,9 @@ async fn cancellable<T>(token: &CancellationToken, future: impl Future<Output = 
 }
 
 /// Stable cache identity shared by GitHub and CNB for the same signed artifact.
+/// Uses the pure hex digest so unverified manifest metadata cannot influence cache paths.
 fn cache_key(version: &str, target: &str, signature: &str) -> String {
-    let hash = blake3::hash(format!("{version}\0{target}\0{signature}").as_bytes()).to_hex();
-    format!("{version}-{target}-{hash}")
+    blake3::hash(format!("{version}\0{target}\0{signature}").as_bytes()).to_hex().to_string()
 }
 
 /// Reads and verifies a completed checkpoint on the blocking pool.

@@ -9,10 +9,10 @@ use ide_core::{IdeError, IdeResult};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -21,6 +21,27 @@ pub const COMMAND_ENV: &str = "OPENIDEA_GIT_COMMAND_ID";
 pub const TOKEN_ENV: &str = "OPENIDEA_ASKPASS_TOKEN";
 /// An unanswered prompt fails after this long.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_ASKPASS_REQUEST_BYTES: u64 = 16 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 8;
+
+struct ActiveConnectionGuard(Arc<AtomicUsize>);
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 pub use ide_core::event::AskpassKind;
 
@@ -87,16 +108,33 @@ impl AskpassServer {
         let token = random_token();
         let pending: Pending = Arc::default();
         let (t, p) = (token.clone(), pending.clone());
+        let active = Arc::new(AtomicUsize::new(0));
         std::thread::Builder::new()
             .name("askpass".into())
             .spawn(move || {
                 let next = AtomicU64::new(1);
                 for stream in listener.incoming().flatten() {
+                    if active
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                            (n < MAX_CONCURRENT_CONNECTIONS).then_some(n + 1)
+                        })
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let guard = ActiveConnectionGuard(active.clone());
                     let id = next.fetch_add(1, Ordering::Relaxed);
                     let (t, p, on_prompt) = (t.clone(), p.clone(), on_prompt.clone());
-                    let _ = std::thread::Builder::new()
+                    if std::thread::Builder::new()
                         .name("askpass-prompt".into())
-                        .spawn(move || serve(stream, id, &t, &p, on_prompt.as_ref()));
+                        .spawn(move || {
+                            let _guard = guard;
+                            serve(stream, id, &t, &p, on_prompt.as_ref());
+                        })
+                        .is_err()
+                    {
+                        // guard drops here if spawn fails
+                    }
                 }
             })
             .map_err(|e| IdeError::internal(format!("askpass: {e}")))?;
@@ -140,12 +178,13 @@ fn serve(
     let mut line = String::new();
     // The helper writes its request at once: an idle connection must not hold a thread.
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-    let Ok(mut reader) = stream.try_clone().map(BufReader::new) else { return };
+    let Ok(cloned) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(cloned.take(MAX_ASKPASS_REQUEST_BYTES));
     if reader.read_line(&mut line).is_err() {
         return;
     }
     let Ok(req) = serde_json::from_str::<Request>(&line) else { return };
-    let answer = if req.token != token {
+    let answer = if !constant_time_eq(&req.token, token) {
         None
     } else {
         let prompt = req.prompt.trim().to_owned();
@@ -176,18 +215,7 @@ fn serve(
 }
 
 fn random_token() -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    // Two independently seeded SipHash keys: unpredictable to other local users.
-    (0..2)
-        .map(|_| {
-            let mut h = RandomState::new().build_hasher();
-            h.write_u128(
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos(),
-            );
-            format!("{:016x}", h.finish())
-        })
-        .collect()
+    format!("{:x}{:x}", uuid::Uuid::new_v4().as_simple(), uuid::Uuid::new_v4().as_simple())
 }
 
 /// When started as the askpass helper (by `ssh` / `git`), forwards the prompt
@@ -200,13 +228,14 @@ pub fn run_helper() -> Option<i32> {
     let silent = std::env::var(ASKPASS_SILENT_ENV).is_ok_and(|value| value == "1");
     let ask = || -> std::io::Result<Option<String>> {
         let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(310)));
         writeln!(
             stream,
             "{}",
             serde_json::to_string(&Request { command_id, silent, token, prompt }).unwrap_or_default()
         )?;
         let mut line = String::new();
-        BufReader::new(stream).read_line(&mut line)?;
+        BufReader::new(stream.take(MAX_ASKPASS_REQUEST_BYTES)).read_line(&mut line)?;
         Ok(serde_json::from_str::<Response>(&line).ok().and_then(|r| r.answer))
     };
     match ask() {

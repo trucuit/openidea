@@ -153,6 +153,8 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
+const MAX_UPDATE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Copies one response body into the persistent file and reports absolute
 /// progress, including bytes recovered from an earlier process.
 async fn append_body(
@@ -162,12 +164,18 @@ async fn append_body(
     total: Option<u64>,
     progress: &mut impl FnMut(u64, Option<u64>),
 ) -> IdeResult<u64> {
+    if total.is_some_and(|t| t > MAX_UPDATE_BYTES) || offset > MAX_UPDATE_BYTES {
+        return Err(IdeError::invalid("update payload exceeds maximum allowed size"));
+    }
     let mut downloaded = offset;
     let body = loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                if downloaded > MAX_UPDATE_BYTES {
+                    break Err(IdeError::invalid("update payload exceeds maximum allowed size"));
+                }
                 file.write_all(&chunk).await?;
-                downloaded += chunk.len() as u64;
                 progress(downloaded, total);
             }
             Ok(None) => break Ok(()),

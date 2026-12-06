@@ -499,12 +499,9 @@ function readSshConfigsFromFile(settingsFile: string): SshRemoteConfig[] | undef
   return ssh.configs.map(parseSshConfigEntry).filter((entry): entry is SshRemoteConfig => entry !== undefined);
 }
 
-export function loadSshConfigs(configDir: string, projectRoot?: string): SshRemoteConfig[] {
-  const globalConfigs = readSshConfigsFromFile(join(configDir, "settings.toml"));
-  const projectConfigs = projectRoot
-    ? readSshConfigsFromFile(join(projectRoot, ".openidea", "settings.toml"))
-    : undefined;
-  return projectConfigs ?? globalConfigs ?? [];
+export function loadSshConfigs(configDir: string, _projectRoot?: string): SshRemoteConfig[] {
+  // Never read SSH endpoints from repository-controlled `.openidea/settings.toml`.
+  return readSshConfigsFromFile(join(configDir, "settings.toml")) ?? [];
 }
 
 export function resolveSshConfig(configs: readonly SshRemoteConfig[], remoteName: string): SshRemoteConfig {

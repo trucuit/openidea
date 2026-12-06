@@ -57,7 +57,11 @@ function token(): string {
 }
 
 async function api<T>(method: string, path: string, body?: unknown): Promise<T | null> {
-  const res = await fetch(path.startsWith("https://") ? path : API + path, {
+  const url = path.startsWith("https://") ? path : API + path;
+  if (new URL(url).origin !== "https://api.cnb.cool") {
+    throw new Error(`Refusing to send CNB_TOKEN to untrusted origin: ${new URL(url).origin}`);
+  }
+  const res = await fetch(url, {
     method,
     headers: {
       authorization: `Bearer ${token()}`,

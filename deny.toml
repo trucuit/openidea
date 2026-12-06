@@ -1,7 +1,7 @@
 [advisories]
 version = 2
 unmaintained = "workspace"
-yanked = "warn"
+yanked = "deny"
 ignore = [
     # SQLx MySQL uses RSA public-key encryption; russh/ssh-key use signatures.
     # No RSA private-key decryption is exposed to attacker-controlled ciphertext.
