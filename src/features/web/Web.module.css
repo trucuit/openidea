@@ -34,6 +34,12 @@
   color: var(--fg-muted);
   font-family: var(--font-ui);
 }
+.trustGate {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+}
 
 .confirmBody {
   display: flex;

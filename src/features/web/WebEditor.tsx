@@ -6,9 +6,10 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import clsx from "clsx";
 import { useEditorRegistry } from "@/editor/api";
+import { executeAction } from "@/platform/actions";
 import { onIdeEvent } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
-import { FloatingToolbar, IconButton } from "@/ui";
+import { Button, FloatingToolbar, IconButton } from "@/ui";
 import { browserIcon, isWebResource, openInBrowser, useBrowsers, useWebPreview, webUrl } from "./browsers";
 import styles from "./Web.module.css";
 import { tx } from "@/platform/i18n";
@@ -56,9 +57,12 @@ function WebPreview({ path }: { path: string }) {
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [seq, setSeq] = useState(0);
-  const root = useProject((s) => s.project?.root ?? null);
+  const project = useProject((s) => s.project);
+  const root = project?.root ?? null;
+  const trusted = project !== null && project.trusted !== false;
 
   useEffect(() => {
+    if (!trusted) return;
     let live = true;
     webUrl(path).then(
       (u) => live && setUrl(u),
@@ -67,11 +71,12 @@ function WebPreview({ path }: { path: string }) {
     return () => {
       live = false;
     };
-  }, [path]);
+  }, [path, trusted]);
 
   // Saved edits to the page or the project's web resources (scripts, styles, images) reload it;
   // other files (notes, sources the page doesn't load) leave its state alone.
   useEffect(() => {
+    if (!trusted) return;
     const scope = root ?? path.slice(0, path.lastIndexOf("/"));
     const affects = (p: string) => p === path || ((p.startsWith(scope + "/") || p === scope) && isWebResource(p));
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -92,16 +97,43 @@ function WebPreview({ path }: { path: string }) {
       offFs();
       offDirty();
     };
-  }, [path, root]);
+  }, [path, root, trusted]);
 
+  if (!trusted) {
+    return (
+      <div className={clsx(styles.preview, styles.message, styles.trustGate)} role="status">
+        <span>{tx("Restricted Mode: trust the project to run scripts in the HTML preview.")}</span>
+        {project !== null && (
+          <Button variant="primary" size="small" onClick={() => void executeAction("project.trust")}>
+            {tx("Trust Project")}
+          </Button>
+        )}
+      </div>
+    );
+  }
   if (error) return <div className={clsx(styles.preview, styles.message)}>{error}</div>;
   if (!url) return <div className={styles.preview} />;
+  const sameOrigin = (() => {
+    try {
+      return new URL(url, window.location.href).origin === window.location.origin;
+    } catch {
+      return true;
+    }
+  })();
+  if (sameOrigin) {
+    return (
+      <div className={clsx(styles.preview, styles.message)}>
+        {tx("HTML preview blocked: preview origin must be isolated from the IDE.")}
+      </div>
+    );
+  }
   return (
     <iframe
       key={seq}
       className={styles.preview}
       title={tx("HTML preview")}
       src={url}
+      referrerPolicy="no-referrer"
       sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups"
     />
   );

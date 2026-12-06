@@ -53,4 +53,17 @@ describe("the built-in HTML preview", () => {
       vi.useRealTimers();
     }
   });
+
+  it("blocks HTML preview when the project is untrusted", async () => {
+    useProject.setState({ project: { root: "/p", trusted: false } as never });
+    useWebPreview.setState({ t: true });
+    const { container } = render(
+      <WebEditor path="/p/page.html" tabId="t">
+        <div />
+      </WebEditor>,
+    );
+    await act(async () => {});
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(container.textContent).toContain("Restricted Mode");
+  });
 });
