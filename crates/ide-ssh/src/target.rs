@@ -373,6 +373,12 @@ pub(crate) fn valid_ssh_user(user: &str) -> bool {
         && user.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@' | '+'))
 }
 
+fn valid_local_user(user: &str) -> bool {
+    !user.is_empty()
+        && !user.starts_with('-')
+        && user.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@' | '+' | ' '))
+}
+
 /// Runs a `Match exec` command; one that does not finish in time counts as not matching.
 fn eval_match_exec(command: &str) -> bool {
     #[cfg(unix)]
@@ -460,11 +466,10 @@ fn eval_match(
                         if !allow_exec {
                             return false;
                         }
-                        if !valid_ssh_host(alias)
-                            || !valid_ssh_host(host)
-                            || !valid_ssh_user(user)
-                            || !valid_ssh_user(&local)
-                        {
+                        let has_remote_user =
+                            user_override.map(str::trim).is_some_and(|s| !s.is_empty()) || out.user.is_some();
+                        let user_ok = if has_remote_user { valid_ssh_user(user) } else { valid_local_user(user) };
+                        if !valid_ssh_host(alias) || !valid_ssh_host(host) || !user_ok || !valid_local_user(&local) {
                             return false;
                         }
                         let cmd = expand_tokens(arg, alias, host, port, user, &local);
@@ -656,6 +661,7 @@ fn config_hop(
     let local = local_user();
     let host = raw.hostname.unwrap_or_else(|| alias.to_owned());
     let port = port_override.or(raw.port).unwrap_or(22);
+    let has_remote_user = user_override.map(str::trim).is_some_and(|s| !s.is_empty()) || raw.user.is_some();
     let user = user_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -664,9 +670,10 @@ fn config_hop(
         .unwrap_or_else(|| local.clone());
     let identity_files =
         raw.identity_files.iter().map(|p| expand(&expand_tokens(p, alias, &host, port, &user, &local))).collect();
+    let user_ok = if has_remote_user { valid_ssh_user(&user) } else { valid_local_user(&user) };
     let proxy_command = match raw.proxy_command.filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("none")) {
         Some(c) => {
-            if !valid_ssh_host(alias) || !valid_ssh_host(&host) || !valid_ssh_user(&user) || !valid_ssh_user(&local) {
+            if !valid_ssh_host(alias) || !valid_ssh_host(&host) || !user_ok || !valid_local_user(&local) {
                 return Err(IdeError::invalid("SSH host or user contains invalid characters for ProxyCommand"));
             }
             Some(expand_tokens(&c, alias, &host, port, &user, &local))

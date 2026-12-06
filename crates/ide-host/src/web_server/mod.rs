@@ -598,11 +598,14 @@ fn is_loopback_host(host: Option<&str>) -> bool {
 }
 
 fn normalize_redirect_path(raw_path: &str) -> String {
+    if raw_path.contains('\\') {
+        return "/".to_owned();
+    }
     let trimmed = raw_path.trim_start_matches('/');
     if trimmed.is_empty() { "/".to_owned() } else { format!("/{trimmed}") }
 }
 
-const INDEX_CSP: &str = "default-src 'self'; img-src 'self' data: blob: http: https:; media-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ws: wss:; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'none'";
+const INDEX_CSP: &str = "default-src 'self'; img-src 'self' data: blob: http: https:; media-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ws: wss:; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; frame-src 'self' http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'self'; form-action 'none'";
 const LOGIN_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'none'";
 const AUTH_BODY_LIMIT: usize = 16 * 1024;
 const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
@@ -1795,11 +1798,14 @@ mod tests {
         assert!(cookie.contains("; Secure"), "cookie={cookie}");
         assert!(cookie.contains("HttpOnly"), "cookie={cookie}");
 
-        // Protocol-relative open redirect (`//evil.example`) must normalize to a single leading `/`.
+        // Protocol-relative open redirect (`//evil.example` and `/\evil.example`) must normalize safely.
         let (status, headers, _) = http_get(server.addr, "//evil.example?token=tok-abc", &[]).await;
         assert_eq!(status, 302);
         let loc = headers.get("location").unwrap();
         assert!(!loc.starts_with("//"), "protocol-relative redirect: {loc}");
+        let (status, headers, _) = http_get(server.addr, r"/\evil.example?token=tok-abc", &[]).await;
+        assert_eq!(status, 302);
+        assert_eq!(headers.get("location").map(String::as_str), Some("/"));
 
         // Entry HTML and login page carry defensive security headers.
         let (status, headers, _) = http_get(server.addr, "/", &[]).await;

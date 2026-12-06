@@ -41,7 +41,11 @@ function sanitizeSvgTree(raw: string, stripAllLinks: boolean): SVGSVGElement | n
   if (!root || root.localName.toLowerCase() !== "svg" || doc.querySelector("parsererror")) {
     return null;
   }
-  for (const bad of [...doc.querySelectorAll("script, foreignObject, iframe, object, embed, form")]) {
+  for (const bad of [
+    ...doc.querySelectorAll(
+      "script, foreignObject, iframe, object, embed, form, animate, set, animateMotion, animateTransform",
+    ),
+  ]) {
     bad.remove();
   }
   for (const el of [root, ...doc.querySelectorAll("*")]) {
@@ -61,7 +65,8 @@ function sanitizeSvgTree(raw: string, stripAllLinks: boolean): SVGSVGElement | n
         }
         continue;
       }
-      if (/url\s*\(\s*["']?\s*(?:javascript|vbscript|data):/i.test(attr.value)) {
+      const normalizedAttr = [...attr.value].filter((c) => c.charCodeAt(0) > 32).join("");
+      if (/url\s*\(\s*["']?\s*(?:javascript|vbscript|data):/i.test(normalizedAttr)) {
         el.removeAttribute(attr.name);
       }
     }

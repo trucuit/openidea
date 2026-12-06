@@ -19,7 +19,8 @@ function getPurifier(): ReturnType<typeof DOMPurify> {
       node.setAttribute("rel", "noopener noreferrer");
     }
     if (node.tagName === "IMG") {
-      const src = node.getAttribute("src")?.trim() ?? "";
+      // Strip C0 control/whitespace bytes before scheme check (browsers ignore <= 0x20 in URLs).
+      const src = [...(node.getAttribute("src") ?? "")].filter((c) => c.charCodeAt(0) > 32).join("");
       if (/^(?:file|ftp):/i.test(src)) {
         node.removeAttribute("src");
       } else if (src) {
