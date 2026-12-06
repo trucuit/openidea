@@ -640,6 +640,9 @@ impl tokio::io::AsyncWrite for ProxyStream {
 }
 
 fn spawn_proxy_command(command: &str) -> Result<ProxyStream, std::io::Error> {
+    if command.contains('\0') {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "ProxyCommand contains NUL byte"));
+    }
     #[cfg(unix)]
     let mut cmd = {
         let mut c = tokio::process::Command::new("/bin/sh");

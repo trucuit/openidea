@@ -352,6 +352,27 @@ fn expand_tokens(template: &str, alias: &str, host: &str, port: u16, remote_user
     out
 }
 
+/// Validates an SSH host or alias before substituting it into `Match exec` or `ProxyCommand`.
+/// Allows ASCII hostnames/aliases and IPv4/IPv6 addresses (optionally bracketed) without
+/// leading `-`, whitespace, control characters, or shell metacharacters.
+pub(crate) fn valid_ssh_host(host: &str) -> bool {
+    if host.is_empty() || host.starts_with('-') {
+        return false;
+    }
+    let ip_candidate = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+    if ip_candidate.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// Validates an SSH username before substituting it into `Match exec` or `ProxyCommand`.
+pub(crate) fn valid_ssh_user(user: &str) -> bool {
+    !user.is_empty()
+        && !user.starts_with('-')
+        && user.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@' | '+'))
+}
+
 /// Runs a `Match exec` command; one that does not finish in time counts as not matching.
 fn eval_match_exec(command: &str) -> bool {
     #[cfg(unix)]
@@ -437,6 +458,13 @@ fn eval_match(
                     "localuser" => pattern_list_matches(arg.split(','), &local),
                     "exec" => {
                         if !allow_exec {
+                            return false;
+                        }
+                        if !valid_ssh_host(alias)
+                            || !valid_ssh_host(host)
+                            || !valid_ssh_user(user)
+                            || !valid_ssh_user(&local)
+                        {
                             return false;
                         }
                         let cmd = expand_tokens(arg, alias, host, port, user, &local);
@@ -620,7 +648,7 @@ fn config_hop(
     alias: &str,
     port_override: Option<u16>,
     user_override: Option<&str>,
-) -> (Hop, Option<String>) {
+) -> IdeResult<(Hop, Option<String>)> {
     let mut raw = RawConfig::default();
     if let Some(p) = config {
         parse_config_file(p, alias, port_override, user_override, &mut raw, 0);
@@ -636,10 +664,15 @@ fn config_hop(
         .unwrap_or_else(|| local.clone());
     let identity_files =
         raw.identity_files.iter().map(|p| expand(&expand_tokens(p, alias, &host, port, &user, &local))).collect();
-    let proxy_command = raw
-        .proxy_command
-        .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("none"))
-        .map(|c| expand_tokens(&c, alias, &host, port, &user, &local));
+    let proxy_command = match raw.proxy_command.filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("none")) {
+        Some(c) => {
+            if !valid_ssh_host(alias) || !valid_ssh_host(&host) || !valid_ssh_user(&user) || !valid_ssh_user(&local) {
+                return Err(IdeError::invalid("SSH host or user contains invalid characters for ProxyCommand"));
+            }
+            Some(expand_tokens(&c, alias, &host, port, &user, &local))
+        }
+        None => None,
+    };
     let proxy_jump = raw.proxy_jump.filter(|j| !j.is_empty() && !j.eq_ignore_ascii_case("none"));
     let (known_hosts, null_known_hosts) = match raw.user_known_hosts_file.as_deref() {
         Some(kh) if kh.eq_ignore_ascii_case("none") || kh == "/dev/null" || kh.eq_ignore_ascii_case("nul") => {
@@ -666,11 +699,11 @@ fn config_hop(
         forwards,
         algorithms,
     };
-    (hop, proxy_jump)
+    Ok((hop, proxy_jump))
 }
 
 /// `[user@]host[:port]` of a `ProxyJump` entry.
-fn jump_hop(config: Option<&Path>, spec: &str) -> Hop {
+fn jump_hop(config: Option<&Path>, spec: &str) -> IdeResult<Hop> {
     let (user, rest) = match spec.rsplit_once('@') {
         Some((u, r)) => (Some(u), r),
         None => (None, spec),
@@ -679,8 +712,11 @@ fn jump_hop(config: Option<&Path>, spec: &str) -> Hop {
         Some((h, p)) if p.parse::<u16>().is_ok() => (h, p.parse().ok()),
         _ => (rest, None),
     };
-    let (hop, _) = config_hop(config, host, port, user);
-    Hop { forwards: Vec::new(), ..hop }
+    if !valid_ssh_host(host) || user.is_some_and(|u| !valid_ssh_user(u)) {
+        return Err(IdeError::invalid("ProxyJump entry contains invalid SSH host or user"));
+    }
+    let (hop, _) = config_hop(config, host, port, user)?;
+    Ok(Hop { forwards: Vec::new(), ..hop })
 }
 
 /// The SSH hosts to go through, the target last.
@@ -689,9 +725,15 @@ pub(crate) fn resolve_hops(target: &SshTarget, config: Option<&Path>) -> IdeResu
     if host.is_empty() {
         return Err(IdeError::invalid("SSH host is empty"));
     }
+    if !valid_ssh_host(host) {
+        return Err(IdeError::invalid("SSH host contains invalid characters"));
+    }
     let user_override = Some(target.user.trim()).filter(|u| !u.is_empty());
+    if user_override.is_some_and(|u| !valid_ssh_user(u)) {
+        return Err(IdeError::invalid("SSH user contains invalid characters"));
+    }
     let (hop, proxy_jump) = if target.auth == SshAuth::OpenSsh {
-        config_hop(config, host, target.port, user_override)
+        config_hop(config, host, target.port, user_override)?
     } else {
         (
             Hop {
@@ -706,7 +748,7 @@ pub(crate) fn resolve_hops(target: &SshTarget, config: Option<&Path>) -> IdeResu
                 forwards: Vec::new(),
                 // Legacy servers are reached through the host's algorithm lists in
                 // `~/.ssh/config`, whichever way the configuration signs in.
-                algorithms: config_hop(config, host, target.port, user_override).0.algorithms,
+                algorithms: config_hop(config, host, target.port, user_override)?.0.algorithms,
             },
             None,
         )
@@ -715,7 +757,14 @@ pub(crate) fn resolve_hops(target: &SshTarget, config: Option<&Path>) -> IdeResu
         Vec::new()
     } else {
         proxy_jump
-            .map(|j| j.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| jump_hop(config, s)).collect())
+            .map(|j| {
+                j.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| jump_hop(config, s))
+                    .collect::<IdeResult<Vec<_>>>()
+            })
+            .transpose()?
             .unwrap_or_default()
     };
     hops.push(hop);
@@ -1018,5 +1067,33 @@ mod tests {
             std::fs::write(&config, format!("Host alias\n  HostName {value}\n")).unwrap();
             assert_eq!(resolve_ssh_remote_url_with(url, Some(&config)), url, "{value:?}");
         }
+    }
+
+    #[test]
+    fn rejects_shell_metacharacters_before_match_exec_and_proxy_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("PWNED");
+        let config = tmp.path().join("config");
+        std::fs::write(
+            &config,
+            format!("Match exec \"touch '{}' # %h\"\n  User bad\nHost *\n  ProxyCommand nc %h %p\n", marker.display()),
+        )
+        .unwrap();
+
+        for bad_host in ["box;id", "$(whoami)", "`id`", "-oProxyCommand=id", "a b", "host\nid"] {
+            let t = SshTarget { host: bad_host.into(), auth: SshAuth::OpenSsh, ..Default::default() };
+            assert!(resolve_hops(&t, Some(&config)).is_err(), "expected rejection for host {bad_host:?}");
+            assert!(!marker.exists(), "Match exec ran for {bad_host:?}");
+        }
+        for bad_user in ["alice;id", "$(id)", "-oOption=x", "u name", "u/x"] {
+            let t =
+                SshTarget { host: "box".into(), user: bad_user.into(), auth: SshAuth::OpenSsh, ..Default::default() };
+            assert!(resolve_hops(&t, Some(&config)).is_err(), "expected rejection for user {bad_user:?}");
+            assert!(!marker.exists(), "Match exec ran for user {bad_user:?}");
+        }
+        // Valid IPv6, hostname, and domain user still pass.
+        assert!(valid_ssh_host("[::1]"));
+        assert!(valid_ssh_host("deng-devbox.coder"));
+        assert!(valid_ssh_user("alice@corp.example"));
     }
 }
