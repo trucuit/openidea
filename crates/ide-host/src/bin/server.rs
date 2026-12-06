@@ -136,6 +136,8 @@ fn parse_web_args(args: &[String]) -> Result<ParsedWebArgs, String> {
         auth_token = None;
     } else if auth_token.is_none() || auth_token.as_deref() == Some("auto") {
         auth_token = Some(web_server::generate_token());
+    } else if auth_token.as_deref().is_some_and(|t| t.trim().len() < 16) {
+        return Err("authentication token must be at least 16 characters (or pass --no-auth)".into());
     }
 
     Ok(ParsedWebArgs {

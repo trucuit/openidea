@@ -14,7 +14,7 @@ use commands::WebShellState;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use futures::{SinkExt, StreamExt};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::header::{self, HeaderValue};
 use hyper::server::conn::http1;
@@ -215,6 +215,8 @@ struct ServerState {
     web_dir: PathBuf,
     base_path: Option<String>,
     auth_token: Option<String>,
+    loopback_bind: bool,
+    auth_failures: Mutex<Vec<std::time::Instant>>,
     instance: String,
 }
 
@@ -299,6 +301,8 @@ pub async fn start(config: WebServerConfig, base: PathBuf) -> IdeResult<RunningW
         web_dir,
         base_path: config.base_path.as_deref().and_then(normalize_base_path),
         auth_token: config.auth_token,
+        loopback_bind: addr.ip().is_loopback(),
+        auth_failures: Mutex::new(Vec::new()),
         instance: generate_token()[..16].to_owned(),
     });
 
@@ -420,7 +424,7 @@ pub fn default_web_dir() -> PathBuf {
 /// Generates a random 24-byte URL-safe hex authentication token.
 pub fn generate_token() -> String {
     let mut bytes = [0u8; 24];
-    let _ = getrandom::fill(&mut bytes);
+    getrandom::fill(&mut bytes).expect("OS CSPRNG failed to generate web auth token");
     let mut out = String::with_capacity(48);
     for b in bytes {
         use std::fmt::Write;
@@ -577,6 +581,33 @@ fn normalize_authority(raw: &str, default_port: Option<&str>) -> String {
     trimmed
 }
 
+fn is_loopback_host(host: Option<&str>) -> bool {
+    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let name = if let Some(rest) = raw.strip_prefix('[') {
+        rest.split_once(']').map(|(ip, _)| ip).unwrap_or(raw)
+    } else if let Some((h, port)) = raw.rsplit_once(':')
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        h
+    } else {
+        raw
+    };
+    name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn normalize_redirect_path(raw_path: &str) -> String {
+    let trimmed = raw_path.trim_start_matches('/');
+    if trimmed.is_empty() { "/".to_owned() } else { format!("/{trimmed}") }
+}
+
+const INDEX_CSP: &str = "default-src 'self'; img-src 'self' data: blob: http: https:; media-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ws: wss:; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'none'";
+const LOGIN_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'none'";
+const AUTH_BODY_LIMIT: usize = 16 * 1024;
+const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_MAX_FAILURES: usize = 10;
+
 /// Validates that a browser WebSocket upgrade request comes from the same host/authority
 /// (preventing Cross-Site WebSocket Hijacking). Requests without an `Origin` header (such as
 /// CLI tools or tests) are allowed.
@@ -648,6 +679,10 @@ async fn handle_http(req: Request<Incoming>, state: Arc<ServerState>) -> Respons
         let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok());
         let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
         let fwd_host = req.headers().get("x-forwarded-host").and_then(|v| v.to_str().ok());
+        if state.auth_token.is_none() && state.loopback_bind && fwd_host.is_none() && !is_loopback_host(host) {
+            tracing::warn!("rejected non-loopback Host on unauthenticated WebSocket upgrade (host={host:?})");
+            return text_response(StatusCode::FORBIDDEN, "application/json", r#"{"error":"host rejected"}"#);
+        }
         if !is_same_origin(origin, host, fwd_host) {
             tracing::warn!("rejected cross-origin WebSocket upgrade (origin={origin:?}, host={host:?})");
             return text_response(StatusCode::FORBIDDEN, "application/json", r#"{"error":"cross-origin rejected"}"#);
@@ -680,8 +715,9 @@ async fn handle_http(req: Request<Incoming>, state: Arc<ServerState>) -> Respons
         AuthStatus::QueryTokenValid => {
             if let Some(ref token) = state.auth_token {
                 let rest = strip_query_param(req.uri().query(), "token");
+                let safe_path = normalize_redirect_path(&raw_path);
                 let target =
-                    if raw_path.ends_with('/') { format!("{raw_path}{rest}") } else { format!("{raw_path}/{rest}") };
+                    if safe_path.ends_with('/') { format!("{safe_path}{rest}") } else { format!("{safe_path}/{rest}") };
                 return Response::builder()
                     .status(StatusCode::FOUND)
                     .header(header::LOCATION, target)
@@ -715,10 +751,29 @@ async fn handle_auth_post(req: Request<Incoming>, raw_path: &str, state: &Server
     let Some(expected) = state.auth_token.as_deref() else {
         return text_response(StatusCode::OK, "application/json", r#"{"ok":true}"#);
     };
+    {
+        let now = std::time::Instant::now();
+        let mut failures = state.auth_failures.lock();
+        failures.retain(|t| now.saturating_duration_since(*t) < AUTH_FAIL_WINDOW);
+        if failures.len() >= AUTH_MAX_FAILURES {
+            return Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::RETRY_AFTER, "60")
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .body(Full::new(Bytes::from_static(br#"{"error":"too many failed attempts"}"#)))
+                .unwrap();
+        }
+    }
     let cookie_hdr = auth_cookie_header(&req, raw_path, expected);
-    let body = match req.into_body().collect().await {
+    let body = match Limited::new(req.into_body(), AUTH_BODY_LIMIT).collect().await {
         Ok(b) => b.to_bytes(),
-        Err(_) => return text_response(StatusCode::BAD_REQUEST, "text/plain; charset=utf-8", "Bad Request"),
+        Err(err) => {
+            if err.is::<http_body_util::LengthLimitError>() {
+                return text_response(StatusCode::PAYLOAD_TOO_LARGE, "text/plain; charset=utf-8", "Payload Too Large");
+            }
+            return text_response(StatusCode::BAD_REQUEST, "text/plain; charset=utf-8", "Bad Request");
+        }
     };
     let supplied = serde_json::from_slice::<Value>(&body)
         .ok()
@@ -738,6 +793,7 @@ async fn handle_auth_post(req: Request<Incoming>, raw_path: &str, state: &Server
             .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
             .unwrap();
     }
+    state.auth_failures.lock().push(std::time::Instant::now());
     text_response(StatusCode::UNAUTHORIZED, "application/json", r#"{"error":"invalid token"}"#)
 }
 
@@ -785,6 +841,10 @@ document.getElementById("f").addEventListener("submit", async (e) => {
         .status(StatusCode::UNAUTHORIZED)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_FRAME_OPTIONS, "DENY")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(header::CONTENT_SECURITY_POLICY, LOGIN_CSP)
         .body(Full::new(Bytes::from_static(HTML.as_bytes())))
         .unwrap()
 }
@@ -1233,7 +1293,11 @@ async fn serve_index_html(web_dir: &Path, head_only: bool, gzip: bool) -> Respon
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CONTENT_LENGTH, len.to_string())
         .header(header::CACHE_CONTROL, "no-cache")
-        .header(header::VARY, "Accept-Encoding");
+        .header(header::VARY, "Accept-Encoding")
+        .header(header::X_FRAME_OPTIONS, "DENY")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(header::CONTENT_SECURITY_POLICY, INDEX_CSP);
     if encoded_gzip {
         builder = builder.header(header::CONTENT_ENCODING, "gzip");
     }
@@ -1730,6 +1794,83 @@ mod tests {
         assert!(cookie.contains("Path=/user/proj/r/session/42/"), "cookie={cookie}");
         assert!(cookie.contains("; Secure"), "cookie={cookie}");
         assert!(cookie.contains("HttpOnly"), "cookie={cookie}");
+
+        // Protocol-relative open redirect (`//evil.example`) must normalize to a single leading `/`.
+        let (status, headers, _) = http_get(server.addr, "//evil.example?token=tok-abc", &[]).await;
+        assert_eq!(status, 302);
+        let loc = headers.get("location").unwrap();
+        assert!(!loc.starts_with("//"), "protocol-relative redirect: {loc}");
+
+        // Entry HTML and login page carry defensive security headers.
+        let (status, headers, _) = http_get(server.addr, "/", &[]).await;
+        assert_eq!(status, 401);
+        assert_eq!(headers.get("x-frame-options").map(String::as_str), Some("DENY"));
+        assert!(headers.contains_key("content-security-policy"));
+
+        let (status, headers, _) = http_get(server.addr, "/", &[("Authorization", "Bearer tok-abc")]).await;
+        assert_eq!(status, 200);
+        assert_eq!(headers.get("x-frame-options").map(String::as_str), Some("DENY"));
+        assert_eq!(headers.get("x-content-type-options").map(String::as_str), Some("nosniff"));
+        assert!(headers.contains_key("content-security-policy"));
+
+        // Oversized POST /api/auth body is rejected with 413 Payload Too Large.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+        let big = "a".repeat(AUTH_BODY_LIMIT + 512);
+        let req = format!(
+            "POST /api/auth HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            server.addr,
+            big.len(),
+            big
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 413"), "resp={resp}");
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_loopback_server_rejects_dns_rebinding_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let web_dir = tmp.path().join("dist");
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(web_dir.join("index.html"), "<!doctype html><html><head></head><body>ok</body></html>").unwrap();
+
+        let server = start(
+            WebServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                base_path: None,
+                web_dir,
+                project: None,
+                trust_project: true,
+                auth_token: None,
+            },
+            home_dir,
+        )
+        .await
+        .unwrap();
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+        let req = concat!(
+            "GET /api/ws HTTP/1.1\r\n",
+            "Host: attacker.example:8080\r\n",
+            "Origin: http://attacker.example:8080\r\n",
+            "Connection: Upgrade, close\r\n",
+            "Upgrade: websocket\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 512];
+        let n = stream.read(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(resp.starts_with("HTTP/1.1 403"), "resp={resp}");
 
         server.shutdown().await;
     }
