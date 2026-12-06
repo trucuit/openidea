@@ -230,8 +230,15 @@ fn looks_textual(content_type: Option<&str>, bytes: &[u8]) -> bool {
     charset::starts_as_text(encoding, &bytes[..bytes.len().min(4096)])
 }
 
-/// The request for one hop: `req`'s headers and body against `url`, the
-/// sensitive headers dropped when the redirect crosses to another host.
+/// Returns true when `url` has the exact same scheme, host, and effective port as `original`.
+fn is_same_origin(original: &reqwest::Url, url: &reqwest::Url) -> bool {
+    original.scheme() == url.scheme()
+        && original.host_str() == url.host_str()
+        && original.port_or_known_default() == url.port_or_known_default()
+}
+
+/// The request for one hop: `req`'s headers and body against `url`. Sensitive
+/// headers and the request body are stripped when a redirect changes scheme, host, or port.
 fn request_to(
     client: &reqwest::Client,
     method: &reqwest::Method,
@@ -240,14 +247,14 @@ fn request_to(
     original: &reqwest::Url,
     url: &reqwest::Url,
 ) -> IdeResult<reqwest::Request> {
-    let same_host = url.host_str() == original.host_str();
+    let same_origin = is_same_origin(original, url);
     let mut builder = client.request(method.clone(), url.clone());
     for (k, v) in &req.headers {
-        if same_host || !SENSITIVE_HEADERS.iter().any(|s| k.eq_ignore_ascii_case(s)) {
+        if same_origin || !SENSITIVE_HEADERS.iter().any(|s| k.eq_ignore_ascii_case(s)) {
             builder = builder.header(k, v);
         }
     }
-    if let Some(body) = body {
+    if same_origin && let Some(body) = body {
         builder = builder.body(body.to_bytes());
     }
     builder.build().map_err(|e| IdeError::invalid(format!("invalid request: {e}")))
@@ -704,7 +711,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cross_host_redirect_keeps_the_method_but_drops_authorization() {
+    async fn cross_host_redirect_keeps_the_method_but_drops_authorization_and_body() {
         let (port_b, server_b) = scripted(vec![response("200 OK", "", "moved")]).await;
         let (port_a, server_a) = scripted(vec![response(
             "301 Moved Permanently",
@@ -725,10 +732,43 @@ mod tests {
         assert!(seen_a[0].0.to_ascii_lowercase().contains("authorization: bearer secret"), "{}", seen_a[0].0);
         assert_eq!(seen_b[0].0.lines().next().unwrap(), "POST /x HTTP/1.1");
         assert!(!seen_b[0].0.to_ascii_lowercase().contains("authorization"), "{}", seen_b[0].0);
-        assert_eq!(seen_b[0].1, "{\"a\":1}");
+        assert_eq!(seen_b[0].1, "");
         assert_eq!(r.status, 200);
         assert_eq!(r.body.as_deref(), Some("moved"));
         assert_eq!(r.redirects.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn same_host_different_port_redirect_strips_sensitive_headers_and_body() {
+        let (port_b, server_b) = scripted(vec![response("200 OK", "", "moved")]).await;
+        let (port_a, server_a) = scripted(vec![response(
+            "307 Temporary Redirect",
+            &format!("Location: http://127.0.0.1:{port_b}/x\r\n"),
+            "",
+        )])
+        .await;
+        let req = PreparedRequest {
+            name: None,
+            method: "POST".into(),
+            url: format!("http://127.0.0.1:{port_a}/start"),
+            headers: vec![("Authorization".into(), "Bearer secret".into()), ("Cookie".into(), "sid=abc".into())],
+            body: Some("secret-body".into()),
+        };
+        execute(&req, &CancellationToken::new()).await.unwrap();
+        let seen_a = server_a.await.unwrap();
+        let seen_b = server_b.await.unwrap();
+        assert!(seen_a[0].0.to_ascii_lowercase().contains("authorization: bearer secret"));
+        assert!(!seen_b[0].0.to_ascii_lowercase().contains("authorization"));
+        assert!(!seen_b[0].0.to_ascii_lowercase().contains("cookie:"));
+        assert_eq!(seen_b[0].1, "");
+    }
+
+    #[test]
+    fn origin_comparison_rejects_scheme_downgrade_and_port_change() {
+        let orig = "https://api.example.com/v1".parse::<reqwest::Url>().unwrap();
+        assert!(is_same_origin(&orig, &"https://api.example.com:443/v2".parse().unwrap()));
+        assert!(!is_same_origin(&orig, &"http://api.example.com/v2".parse().unwrap()));
+        assert!(!is_same_origin(&orig, &"https://api.example.com:8443/v2".parse().unwrap()));
     }
 
     #[tokio::test]

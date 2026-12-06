@@ -162,8 +162,12 @@ The `url` field in the result is as written in the file (unsubstituted); transpo
             if !headers.is_empty() {
                 detail.push_str(&format!("\nHeaders: {}", headers.join(", ")));
             }
-            if prepared.body.is_some() {
-                detail.push_str("\nBody: present");
+            if let Some(ref body) = prepared.body {
+                if body.file_inputs().is_empty() {
+                    detail.push_str("\nBody: present");
+                } else {
+                    detail.push_str(&format!("\nBody: present (files: {})", body.file_inputs().join(", ")));
+                }
             }
             call.confirm(&subject, Some(detail)).await?;
 

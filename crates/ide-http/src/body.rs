@@ -14,10 +14,17 @@ pub(crate) enum BodyChunk {
 
 /// Serialized as [`RequestBody::display`]: the UI and the history never hold a binary file's bytes,
 /// so a body read back from either is for display only.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(from = "String", into = "String")]
 pub struct RequestBody {
     chunks: Vec<BodyChunk>,
+    file_inputs: Vec<String>,
+}
+
+impl PartialEq for RequestBody {
+    fn eq(&self, other: &Self) -> bool {
+        self.chunks == other.chunks
+    }
 }
 
 impl RequestBody {
@@ -31,10 +38,16 @@ impl RequestBody {
 
     /// Adds the content of the file included as `< path`.
     pub(crate) fn push_file(&mut self, path: &str, bytes: Vec<u8>) {
+        self.file_inputs.push(path.to_owned());
         match std::str::from_utf8(&bytes) {
             Ok(text) if !text.contains('\0') => self.push_text(text),
             _ => self.chunks.push(BodyChunk::Binary { path: path.to_owned(), bytes: bytes.into() }),
         }
+    }
+
+    /// Relative or absolute file paths included via `< path` directives.
+    pub fn file_inputs(&self) -> &[String] {
+        &self.file_inputs
     }
 
     pub(crate) fn chunks(&self) -> &[BodyChunk] {
@@ -71,7 +84,7 @@ impl RequestBody {
 
 impl From<String> for RequestBody {
     fn from(text: String) -> Self {
-        Self { chunks: vec![BodyChunk::Text(text)] }
+        Self { chunks: vec![BodyChunk::Text(text)], file_inputs: Vec::new() }
     }
 }
 
