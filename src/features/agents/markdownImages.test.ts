@@ -9,8 +9,7 @@ it.each([
   ["C:/shots/code.png", "/repo", "C:/shots/code.png"],
   [String.raw`C:\shots\code.png`, "C:/repo", "C:/shots/code.png"],
   [String.raw`images\code.png`, String.raw`C:\repo`, "C:/repo/images/code.png"],
-  [String.raw`\\server\share\code.png`, "C:/repo", "//server/share/code.png"],
-  ["file://server/share/code.png", "C:/repo", "//server/share/code.png"],
+  [String.raw`\\server\share\code.png`, String.raw`\\server\share\repo`, "//server/share/code.png"],
   ["file:///C:/shots/code%20one.png", "C:/repo", "C:/shots/code one.png"],
 ])("resolves host image paths: %s", (src, cwd, path) => {
   expect(imageTarget(src, cwd)).toEqual({ path });
@@ -28,8 +27,13 @@ it.each([
   "file:///tmp/%ZZ.png",
   "https://",
   "https://example.com/\ncode.png",
+  String.raw`\\attacker\share\code.png`,
+  "file://attacker/share/code.png",
+  String.raw`\\?\UNC\attacker\share\code.png`,
+  String.raw`\??\UNC\attacker\share\code.png`,
 ])("rejects unsupported or malformed sources: %s", (src) => {
   expect(imageTarget(src, "/repo")).toBeNull();
+  expect(imageTarget(src, "C:/repo")).toBeNull();
 });
 
 it("treats protocol-relative URLs as HTTPS, rather than host files", () => {

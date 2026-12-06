@@ -1,5 +1,5 @@
 import { call, commands } from "@/platform/ipc";
-import { ipcPath } from "@/platform/paths";
+import { ipcPath, onOtherShare } from "@/platform/paths";
 import { tx } from "@/platform/i18n";
 import { applyImageZoomWidth, svgDataUrlSize } from "@/ui/svgSize";
 import styles from "./Session.module.css";
@@ -22,15 +22,18 @@ export function imageTarget(source: string, cwd: string): ImageTarget | null {
     let path: string;
     if (/^file:/i.test(src)) {
       const url = new URL(src);
+      // Reject remote-host `file://server/share/...` URLs so untrusted text cannot trigger SMB/UNC lookups.
+      if (url.hostname && url.hostname.toLowerCase() !== "localhost") return null;
       path = decodeURIComponent(url.pathname);
       if (/^\/[a-z]:\//i.test(path)) path = path.slice(1);
-      if (url.hostname && url.hostname !== "localhost") path = `//${url.hostname}${path}`;
     } else {
       if (/^[a-z][a-z\d+.-]*:/i.test(src) && !/^[a-z]:[\\/]/i.test(src)) return null;
+      if (/^[\\/]\?\?[\\/]/.test(src)) return null;
       path = ipcPath(decodeURIComponent(src.split(/[?#]/, 1)[0]!));
     }
     if (!path || hasControl(path)) return null;
-    if (path.startsWith("/") || /^[a-z]:\//i.test(path)) return { path };
+    if (/^\/\/[?.]\//.test(path) || onOtherShare(path, cwd)) return null;
+    if (path.startsWith("/") || /^[a-z]:\//i.test(path) || path.startsWith("//")) return { path };
     const base = ipcPath(cwd).replace(/\/$/, "");
     if (/^[a-z]:\//i.test(base) || base.startsWith("//")) path = path.replace(/\\/g, "/");
     return { path: `${base}/${path}` };
