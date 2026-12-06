@@ -59,20 +59,28 @@ function fileUrlTarget(url: string): { path: string; line?: number; col?: number
   return { path, line: m[2] ? Number(m[2]) : undefined, col: m[3] ? Number(m[3]) : undefined };
 }
 
+const MAX_LINK_LINE = 4000;
+const MAX_LINKS_PER_LINE = 256;
+
 export function findTerminalLinks(text: string): TerminalLink[] {
+  if (text.length > MAX_LINK_LINE) return [];
   const links: TerminalLink[] = [];
   for (const m of text.matchAll(URL_RE)) {
     const url = trimUrl(m[0]);
     const end = m.index + url.length;
-    const file = fileUrlTarget(url);
-    links.push(
-      file
-        ? { kind: "file", start: m.index, end, text: url, ...file }
-        : { kind: "url", start: m.index, end, text: url, url },
-    );
+    if (/^file:/i.test(url)) {
+      const file = fileUrlTarget(url);
+      // Never fall back to emitting `file://` as `kind: "url"` (which passes to the OS opener).
+      if (file) links.push({ kind: "file", start: m.index, end, text: url, ...file });
+      if (links.length >= MAX_LINKS_PER_LINE) break;
+      continue;
+    }
+    links.push({ kind: "url", start: m.index, end, text: url, url });
+    if (links.length >= MAX_LINKS_PER_LINE) break;
   }
   const overlaps = (s: number, e: number) => links.some((l) => s < l.end && e > l.start);
   for (const m of text.matchAll(FILE_RE)) {
+    if (links.length >= MAX_LINKS_PER_LINE) break;
     const start = m.index;
     if (start > 0 && /[\w/.~-]/.test(text[start - 1]!)) continue;
     const end = start + m[0].length;
@@ -176,6 +184,7 @@ function trimTokenBounds(text: string, from: number, to: number): { start: numbe
  * (e.g. a quoted spaced path ahead of its inner whitespace-split tokens).
  */
 export function findPathCandidates(text: string, existing = findTerminalLinks(text)): PathCandidate[] {
+  if (text.length > MAX_LINK_LINE) return [];
   const overlapsLink = (s: number, e: number) => existing.some((l) => s < l.end && e > l.start);
   const seen = new Set<string>();
   const out: PathCandidate[] = [];

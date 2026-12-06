@@ -112,6 +112,12 @@ describe("terminal links", () => {
     expect(findTerminalLinks("file://host/srv/x.txt")).toEqual([
       expect.objectContaining({ kind: "file", path: "/srv/x.txt", line: undefined }),
     ]);
+    // Malformed or Windows-backslash file:// URLs must never fall back to external URL links.
+    expect(findTerminalLinks("file://C:\\Windows\\System32\\calc.exe")).toEqual([]);
+    expect(findTerminalLinks("file://\\\\attacker\\share\\evil.exe")).toEqual([]);
+    expect(findTerminalLinks("file:///bad%ZZpath")).toEqual([]);
+    // Overlong lines are skipped cleanly without main-thread regex backtracking.
+    expect(findTerminalLinks("a/".repeat(2500) + "file.ts:1:1")).toEqual([]);
   });
 
   it("trims trailing punctuation from URLs", () => {

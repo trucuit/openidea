@@ -12,7 +12,7 @@ import { LanguageDescription, type Language } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
 import { classHighlighter, highlightTree } from "@lezer/highlight";
 import type { Markup } from "@/bindings";
-import { isTauri } from "@/platform/ipc";
+import { openExternalUrl } from "@/platform/openUrl";
 import { onOtherShare } from "@/platform/paths";
 import { useProject } from "@/platform/project";
 import { isVirtualUri } from "@/platform/virtualDocs";
@@ -249,8 +249,8 @@ export function openDocLink(href: string) {
   const target = sourceLink(href);
   if (target) {
     void openCodeLocation(target.path, { line: target.line, col: target.col });
-  } else if (/^https?:\/\//.test(href) && isTauri()) {
-    void import("@tauri-apps/plugin-opener").then((m) => m.openUrl(href)).catch(() => {});
+  } else {
+    void openExternalUrl(href).catch(() => {});
   }
 }
 

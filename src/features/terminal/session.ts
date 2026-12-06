@@ -11,6 +11,7 @@ import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
 import screenCss from "./sessionScreen.css?inline";
 import { Channel } from "@tauri-apps/api/core";
 import { call, commands, isTauri, type TerminalId } from "@/platform/ipc";
+import { openExternalUrl } from "@/platform/openUrl";
 import { tx } from "@/platform/i18n";
 import {
   editorService,
@@ -199,12 +200,7 @@ const RESTART_HINT = "\x1b[2mPress Enter to restart\x1b[0m";
 
 export async function openExternal(url: string) {
   try {
-    if (isTauri()) {
-      const { openUrl } = await import("@tauri-apps/plugin-opener");
-      await openUrl(url);
-    } else {
-      window.open(url, "_blank", "noopener");
-    }
+    await openExternalUrl(url);
   } catch (e) {
     notifications().notify({ level: "error", title: "Cannot open link", body: String(e) });
   }
@@ -218,7 +214,7 @@ export async function openExternal(url: string) {
 export const LINK_HANDLER: ILinkHandler = {
   activate: (event, uri) => {
     event.preventDefault();
-    if (/^https?:\/\//i.test(uri)) void openExternal(uri);
+    void openExternal(uri);
   },
 };
 
