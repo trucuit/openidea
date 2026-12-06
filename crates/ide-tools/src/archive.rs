@@ -6,6 +6,9 @@ use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::path::{Component, Path, PathBuf};
 
+const MAX_ARCHIVE_ENTRIES: usize = 50_000;
+const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchiveKind {
     Zip,
@@ -67,10 +70,14 @@ pub fn extract(
         ArchiveKind::TarBz2 => extract_with_tar(archive, dest, "-xjf", cancel),
         ArchiveKind::Gz => {
             validate_single_name(dest, single_name)?;
-            let mut gz = flate2::read::GzDecoder::new(BufReader::new(File::open(archive)?));
+            let gz = flate2::read::GzDecoder::new(BufReader::new(File::open(archive)?));
             let target = dest.join(single_name);
             let mut out = File::create(&target)?;
-            io::copy(&mut gz, &mut out).map_err(|e| io_err("decompressing", e))?;
+            let mut limited = io::Read::take(gz, MAX_ARCHIVE_BYTES + 1);
+            let copied = io::copy(&mut limited, &mut out).map_err(|e| io_err("decompressing", e))?;
+            if copied > MAX_ARCHIVE_BYTES {
+                return Err(IdeError::invalid("compressed archive exceeds maximum uncompressed size"));
+            }
             make_executable(&target)
         }
         ArchiveKind::Raw => {
@@ -85,10 +92,20 @@ pub fn extract(
 fn extract_tar<R: io::Read>(mut archive: tar::Archive<R>, dest: &Path, cancel: &CancellationToken) -> IdeResult<()> {
     archive.set_preserve_permissions(false);
     archive.set_overwrite(true);
+    let mut entries = 0usize;
+    let mut total_bytes = 0u64;
     let result = (|| {
         for entry in archive.entries().map_err(|e| io_err("reading archive", e))? {
             check(cancel)?;
+            entries += 1;
+            if entries > MAX_ARCHIVE_ENTRIES {
+                return Err(IdeError::invalid("tar archive exceeds maximum entry count"));
+            }
             let mut entry = entry.map_err(|e| io_err("reading archive", e))?;
+            total_bytes = total_bytes.saturating_add(entry.header().size().unwrap_or(0));
+            if total_bytes > MAX_ARCHIVE_BYTES {
+                return Err(IdeError::invalid("tar archive exceeds maximum uncompressed size"));
+            }
             if entry.header().entry_type().is_symlink() {
                 let path = entry.path().map_err(|e| io_err("reading archive path", e))?;
                 if let Some(target) = entry.link_name().map_err(|e| io_err("reading archive link", e))? {
@@ -104,8 +121,18 @@ fn extract_tar<R: io::Read>(mut archive: tar::Archive<R>, dest: &Path, cancel: &
     result.and(sanitized)
 }
 
-fn extract_zip(archive: &Path, dest: &Path, cancel: &CancellationToken) -> IdeResult<()> {
+fn extract_zip_limited(
+    archive: &Path,
+    dest: &Path,
+    max_entries: usize,
+    max_bytes: u64,
+    cancel: &CancellationToken,
+) -> IdeResult<()> {
     let mut zip = zip::ZipArchive::new(BufReader::new(File::open(archive)?)).map_err(|e| io_err("reading zip", e))?;
+    if zip.len() > max_entries {
+        return Err(IdeError::invalid("zip archive exceeds maximum entry count"));
+    }
+    let mut total_bytes = 0u64;
     for i in 0..zip.len() {
         check(cancel)?;
         let mut file = zip.by_index(i).map_err(|e| io_err("reading zip", e))?;
@@ -124,7 +151,7 @@ fn extract_zip(archive: &Path, dest: &Path, cancel: &CancellationToken) -> IdeRe
         }
         if file.is_symlink() {
             let mut target = String::new();
-            io::Read::read_to_string(&mut file, &mut target)?;
+            io::Read::read_to_string(&mut io::Read::take(&mut file, 64 * 1024), &mut target)?;
             validate_link(dest, &rel, Path::new(&target))?;
             let _ = fs::remove_file(&out);
             #[cfg(unix)]
@@ -135,7 +162,14 @@ fn extract_zip(archive: &Path, dest: &Path, cancel: &CancellationToken) -> IdeRe
             continue;
         }
         let mut w = File::create(&out)?;
-        io::copy(&mut file, &mut w).map_err(|e| io_err("extracting", e))?;
+        let remaining = max_bytes.saturating_sub(total_bytes);
+        let mut limited = io::Read::take(file, remaining.saturating_add(1));
+        let copied = io::copy(&mut limited, &mut w).map_err(|e| io_err("extracting", e))?;
+        total_bytes = total_bytes.saturating_add(copied);
+        if total_bytes > max_bytes {
+            return Err(IdeError::invalid("zip archive exceeds maximum uncompressed size"));
+        }
+        let file = limited.into_inner();
         #[cfg(unix)]
         if let Some(mode) = file.unix_mode() {
             use std::os::unix::fs::PermissionsExt;
@@ -145,12 +179,22 @@ fn extract_zip(archive: &Path, dest: &Path, cancel: &CancellationToken) -> IdeRe
     Ok(())
 }
 
+fn extract_zip(archive: &Path, dest: &Path, cancel: &CancellationToken) -> IdeResult<()> {
+    extract_zip_limited(archive, dest, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_BYTES, cancel)
+}
+
 /// `.tar.xz` / `.tar.bz2` go through the system `tar` (bsdtar on macOS/Windows, GNU tar
 /// + xz / bzip2 on Linux).
 fn extract_with_tar(archive: &Path, dest: &Path, flags: &str, cancel: &CancellationToken) -> IdeResult<()> {
+    if archive.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('-')) {
+        return Err(IdeError::invalid("archive filename cannot start with '-'"));
+    }
+    let safe_archive = if archive.is_relative() { Path::new(".").join(archive) } else { archive.to_path_buf() };
     let tar = which::which("tar").map_err(|_| IdeError::unavailable("`tar` is required to unpack this archive"))?;
     let mut cmd = std::process::Command::new(tar);
-    cmd.arg(flags).arg(archive).arg("--no-same-owner").arg("--no-same-permissions").arg("-C").arg(dest);
+    #[cfg(target_os = "linux")]
+    cmd.arg("--force-local");
+    cmd.arg(flags).arg(&safe_archive).arg("--no-same-owner").arg("--no-same-permissions").arg("-C").arg(dest);
     let result = crate::process::run_collect(cmd, cancel, &|_| {});
     // System tar implementations differ in which special permission bits they retain.
     // Sanitize partial extractions too, without following archive-created links.
@@ -836,5 +880,27 @@ mod tests {
         let link = link_executable(&tmp.path().join("bin"), "tool", &target).unwrap();
         let out = std::process::Command::new(&link).arg("there").output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi there");
+    }
+
+    #[test]
+    fn zip_extraction_rejects_oversized_or_overcount_archives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("bomb.zip");
+        {
+            let mut w = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("a.txt", opts).unwrap();
+            w.write_all(&vec![b'x'; 2048]).unwrap();
+            w.start_file("b.txt", opts).unwrap();
+            w.write_all(b"hi").unwrap();
+            w.finish().unwrap();
+        }
+        let err_count =
+            extract_zip_limited(&zip_path, &tmp.path().join("out1"), 1, 10_000, &CancellationToken::new()).unwrap_err();
+        assert!(err_count.to_string().contains("entry count"), "{err_count}");
+
+        let err_size =
+            extract_zip_limited(&zip_path, &tmp.path().join("out2"), 10, 1024, &CancellationToken::new()).unwrap_err();
+        assert!(err_size.to_string().contains("uncompressed size"), "{err_size}");
     }
 }
