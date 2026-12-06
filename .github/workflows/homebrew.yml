@@ -29,11 +29,12 @@ jobs:
     env:
       TAG: ${{ inputs.tag }}
       TAP: l0ng-ai/homebrew-tap
-      HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Check tag and deploy key
         id: check
+        env:
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
         run: |
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::notice::$TAG is not a stable release: the cask stays as is"

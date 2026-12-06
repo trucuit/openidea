@@ -114,10 +114,11 @@ jobs:
     environment: release
     runs-on: ubuntu-22.04
     env:
-      SIGNING_KEY: ${{ secrets.PLUGIN_SIGNING_KEY }}
       NIGHTLY: ${{ inputs.nightly == true }}
     steps:
       - id: key
+        env:
+          SIGNING_KEY: ${{ secrets.PLUGIN_SIGNING_KEY }}
         run: |
           if [ "$NIGHTLY" = true ]; then
             echo "a nightly does not publish the official plugins"
@@ -152,6 +153,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SIGNING_KEY: ${{ secrets.PLUGIN_SIGNING_KEY }}
         run: |
           set -euo pipefail
           tool="$PWD/target/release/openidea-plugin"
