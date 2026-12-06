@@ -142,7 +142,7 @@ export function sanitizedSvgUrl(source: string): string {
     ADD_TAGS: ["use"],
     RETURN_DOM_FRAGMENT: true,
   });
-  const svg = clean.querySelector("svg");
+  const svg = clean?.querySelector("svg");
   if (!svg) return "";
   for (const node of [svg, ...svg.querySelectorAll("*")]) {
     if (!Object.hasOwn(SVG_TAGS, node.localName.toLowerCase())) {

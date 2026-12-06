@@ -36,6 +36,8 @@ export interface FindResult {
 
 /** Matches collected per search; the counter shows `N+` beyond this. */
 export const MAX_MATCHES = 2000;
+/** Time budget (ms) for a single synchronous search so pathological regexes cannot freeze the UI. */
+const REGEX_TIME_BUDGET_MS = 250;
 
 const REGEX_SPECIALS = /[.*+?^${}()|[\]\\]/g;
 const WORD_CHAR = /[\p{L}\p{N}_$]/u;
@@ -60,11 +62,19 @@ export function findInLines(
     return { matches: [], overflow: false, invalid: true };
   }
   const matches: ConsoleMatch[] = [];
+  const startedAt = options.regex ? performance.now() : 0;
   for (let line = 0; line < lines.length; line++) {
+    if (options.regex && (line & 63) === 0 && performance.now() - startedAt > REGEX_TIME_BUDGET_MS) {
+      return { matches, overflow: true, invalid: false };
+    }
     const { id, text } = lines[line]!;
     re.lastIndex = 0;
     let found: RegExpExecArray | null;
+    let lineHits = 0;
     while ((found = re.exec(text))) {
+      if (options.regex && (++lineHits & 63) === 0 && performance.now() - startedAt > REGEX_TIME_BUDGET_MS) {
+        return { matches, overflow: true, invalid: false };
+      }
       const start = found.index;
       const end = start + found[0].length;
       // Empty matches (e.g. `x*`) would otherwise loop forever.

@@ -5,6 +5,8 @@
  * Links stay: they are followed only on a click.
  */
 
+import DOMPurify from "dompurify";
+
 /** Whether the webview would read `value` as an address on another host: it drops blanks and takes `\` for `/`. */
 const namesHost = (value: string) =>
   /^(https?:|[\\/]{2})/i.test([...value].filter((c) => c.charCodeAt(0) > 32).join(""));
@@ -27,9 +29,15 @@ function localCss(css: string): string {
 
 /** `svg` parsed where nothing loads, without what would fetch from another host. */
 export function localSvg(svg: string): DocumentFragment {
-  const template = document.createElement("template");
-  template.innerHTML = svg;
-  for (const element of template.content.querySelectorAll("*")) {
+  const clean =
+    DOMPurify.sanitize(svg, {
+      USE_PROFILES: { svg: true, svgFilters: true, html: true },
+      ADD_TAGS: ["style", "foreignObject"],
+      ADD_ATTR: ["style", "marker-end", "marker-start", "marker-mid"],
+      FORBID_TAGS: ["script", "iframe", "object", "embed", "form"],
+      RETURN_DOM_FRAGMENT: true,
+    }) ?? document.createDocumentFragment();
+  for (const element of clean.querySelectorAll("*")) {
     if (element.localName === "style") element.textContent = localCss(element.textContent ?? "");
     for (const { name, value } of [...element.attributes]) {
       if (
@@ -43,5 +51,5 @@ export function localSvg(svg: string): DocumentFragment {
       else if (name === "style" || /url\(|\\/i.test(value)) element.setAttribute(name, localCss(value));
     }
   }
-  return template.content;
+  return clean;
 }

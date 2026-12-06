@@ -140,9 +140,12 @@ export function shouldActivateWebRuntime(): boolean {
   return false;
 }
 
+const SAFE_WINDOW_LABEL = /^[a-zA-Z0-9_-]{1,64}$/;
+
 function allocateWindowLabel(): string {
   const params = new URLSearchParams(window.location.search);
-  const explicit = params.get("window")?.trim();
+  const rawExplicit = params.get("window")?.trim();
+  const explicit = rawExplicit && SAFE_WINDOW_LABEL.test(rawExplicit) ? rawExplicit : null;
   if (explicit) {
     try {
       sessionStorage.setItem(WINDOW_SESSION_KEY, explicit);
@@ -153,11 +156,15 @@ function allocateWindowLabel(): string {
   }
   try {
     const saved = sessionStorage.getItem(WINDOW_SESSION_KEY);
-    if (saved) return saved;
+    if (saved && SAFE_WINDOW_LABEL.test(saved)) return saved;
   } catch {
     /* storage unavailable */
   }
-  const label = params.has("newWindow") ? `web-${Math.random().toString(36).slice(2, 10)}` : "main";
+  const randomId =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().slice(0, 12)
+      : Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0")).join("");
+  const label = params.has("newWindow") ? `web-${randomId}` : "main";
   try {
     sessionStorage.setItem(WINDOW_SESSION_KEY, label);
   } catch {

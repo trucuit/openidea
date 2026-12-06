@@ -217,14 +217,16 @@ function wrapPlainNames(code: HTMLElement) {
 
 /** A documentation link to a source position (`file://…#L12,5`, `jdt://…#L42`); null for web links. */
 export function sourceLink(href: string): { path: string; line: number; col: number } | null {
-  if (href.startsWith("file://")) {
+  if (/^file:\/\//i.test(href)) {
     let url: URL;
+    let path: string;
     try {
       url = new URL(href);
+      if (url.hostname && url.hostname.toLowerCase() !== "localhost") return null;
+      path = decodeURIComponent(url.pathname);
     } catch {
       return null;
     }
-    const path = decodeURIComponent(url.pathname);
     // Documentation is text someone else wrote.
     if (onOtherShare(path, useProject.getState().project?.root ?? "")) return null;
     // typescript-language-server encodes the comma (`#L20%2C3`).

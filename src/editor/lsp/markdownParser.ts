@@ -10,15 +10,36 @@ const ALLOWED_URI = /^(?:(?:(?:f|ht)tps?|mailto|tel|file|jdt):|[^a-z]|[a-z+.-]+(
 // Servers escape literal brackets in hover signatures (`\[`), see `isPaddedBracketMath`.
 const marked = new Marked({ gfm: true, breaks: false }).use(mathExtension({ strictBrackets: true }));
 
+let purifier: ReturnType<typeof DOMPurify> | null = null;
+function getPurifier(): ReturnType<typeof DOMPurify> {
+  if (purifier) return purifier;
+  const p = DOMPurify(window);
+  p.addHook("afterSanitizeAttributes", (node) => {
+    if (node.tagName === "A") {
+      node.setAttribute("rel", "noopener noreferrer");
+    }
+    if (node.tagName === "IMG") {
+      const src = node.getAttribute("src")?.trim() ?? "";
+      if (/^(?:file|ftp):/i.test(src)) {
+        node.removeAttribute("src");
+      } else if (src) {
+        node.setAttribute("referrerpolicy", "no-referrer");
+      }
+    }
+  });
+  purifier = p;
+  return p;
+}
+
 export function markdownToSafeHtml(markdown: string): string {
   const html = marked.parse(markdown, { async: false }) as string;
   // Comments and docs come from anyone; a `<style>` here would restyle the whole IDE.
-  const root = DOMPurify.sanitize(html, {
+  const root = getPurifier().sanitize(html, {
     USE_PROFILES: { html: true },
     ALLOWED_URI_REGEXP: ALLOWED_URI,
     ADD_ATTR: ["data-math"],
-    FORBID_TAGS: ["style", "form"],
-    FORBID_ATTR: ["style"],
+    FORBID_TAGS: ["style", "form", "audio", "video", "source", "iframe", "object", "embed"],
+    FORBID_ATTR: ["style", "srcset", "poster"],
     RETURN_DOM: true,
   }) as HTMLElement;
   renderMath(root);

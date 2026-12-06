@@ -16,6 +16,59 @@ const MAX_FIT = 4;
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
+const RESERVED_UI_IDS = new Set([
+  "stage",
+  "canvas",
+  "banner",
+  "engine",
+  "zoom-in",
+  "zoom-out",
+  "zoom-fit",
+  "zoom-reset",
+  "zoom-label",
+  "export-svg",
+  "export-png",
+]);
+
+function isDangerousUri(value: string): boolean {
+  const normalized = [...value].filter((c) => c.charCodeAt(0) > 32).join("");
+  return /^(?:javascript|vbscript|data):/i.test(normalized);
+}
+
+function sanitizeSvgTree(raw: string, stripAllLinks: boolean): SVGSVGElement | null {
+  const doc = new DOMParser().parseFromString(raw, "image/svg+xml");
+  const root = doc.documentElement;
+  if (!root || root.localName.toLowerCase() !== "svg" || doc.querySelector("parsererror")) {
+    return null;
+  }
+  for (const bad of [...doc.querySelectorAll("script, foreignObject, iframe, object, embed, form")]) {
+    bad.remove();
+  }
+  for (const el of [root, ...doc.querySelectorAll("*")]) {
+    for (const attr of [...el.attributes]) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith("on") || name === "formaction") {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (name === "id" && RESERVED_UI_IDS.has(attr.value)) {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (name === "href" || name === "xlink:href" || name === "target") {
+        if (stripAllLinks || name === "target" || isDangerousUri(attr.value)) {
+          el.removeAttribute(attr.name);
+        }
+        continue;
+      }
+      if (/url\s*\(\s*["']?\s*(?:javascript|vbscript|data):/i.test(attr.value)) {
+        el.removeAttribute(attr.name);
+      }
+    }
+  }
+  return document.importNode(root, true) as unknown as SVGSVGElement;
+}
+
 function start(bridge: OpenideaBridge) {
   const stage = $<HTMLDivElement>("stage");
   const canvas = $<HTMLDivElement>("canvas");
@@ -73,7 +126,12 @@ function start(bridge: OpenideaBridge) {
     const problems = problemsOf(result);
     report(problems);
     if (result.status === "success") {
-      canvas.innerHTML = withoutLinks(result.output);
+      const safeSvg = sanitizeSvgTree(withoutLinks(result.output), true);
+      if (safeSvg) {
+        canvas.replaceChildren(safeSvg);
+      } else {
+        canvas.replaceChildren();
+      }
       canvas.classList.remove("stale");
       banner.hidden = true;
       if (fitted) fit();
@@ -90,11 +148,13 @@ function start(bridge: OpenideaBridge) {
     timer = window.setTimeout(render, delay);
   };
 
-  /** The graph as Graphviz draws it, without the theme's defaults. */
+  /** The graph as Graphviz draws it, without the theme's defaults (with unsafe links/scripts stripped). */
   function exportSvg(): string | null {
     if (!viz) return null;
     const result = viz.render(text, renderOptions(engine, null));
-    return result.status === "success" ? result.output : null;
+    if (result.status !== "success") return null;
+    const safeSvg = sanitizeSvgTree(result.output, false);
+    return safeSvg ? new XMLSerializer().serializeToString(safeSvg) : null;
   }
 
   /** Runs an export; a failure (no dialog, the image not drawn) shows in the banner. */

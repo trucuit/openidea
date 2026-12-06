@@ -68,11 +68,14 @@ export function exportName(file: string, extension: string): string {
 }
 
 /**
- * Graphviz's SVG without its links, for the preview: Graphviz writes a graph's
- * `URL` / `href` attributes as given (`javascript:` too), and the preview's
- * page may run inline script. Exports keep them. Graphviz quotes attribute
- * values with `"` and escapes the ones inside, so a value never holds one.
+ * Graphviz's SVG without active scripts or links, for the preview: Graphviz writes a graph's
+ * `URL` / `href` attributes as given (`javascript:` too). `main.ts` also parses the output with
+ * `DOMParser` before inserting it into the document.
  */
 export function withoutLinks(svg: string): string {
-  return svg.replace(/\s(?:xlink:)?(?:href|target)="[^"]*"/g, "");
+  return svg
+    .replace(/<script\b[\s\S]*?<\/script>/gi, "")
+    .replace(/<foreignObject\b[\s\S]*?<\/foreignObject>/gi, "")
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*')/gi, "")
+    .replace(/\s(?:xlink:)?(?:href|target|formaction)\s*=\s*(?:"[^"]*"|'[^']*')/gi, "");
 }

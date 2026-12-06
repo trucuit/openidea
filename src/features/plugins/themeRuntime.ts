@@ -68,8 +68,9 @@ export function pluginThemeCss(theme: ActiveTheme["theme"]): string {
   const kind = theme.kind === "light" ? "light" : "dark";
   const decls = [`  color-scheme: ${kind};`];
   for (const [name, value] of Object.entries(theme.tokens)) {
-    // Backend validates; keep the guard so a malformed payload can't inject declarations.
-    if (!/^--[a-z0-9-]+$/.test(name) || value == null || /[;{}<>\\]/.test(value)) continue;
+    // Backend validates; keep the guard so a malformed payload can't inject declarations or external fetches.
+    if (!/^--[a-z0-9-]+$/.test(name) || value == null || /[;{}<>\\]|url\s*\(|image-set\s*\(|@import/i.test(value))
+      continue;
     decls.push(`  ${name}: ${value};`);
   }
   return `:root[data-plugin-theme]:not([data-plugin-theme=""]) {\n${decls.join("\n")}\n}\n`;
